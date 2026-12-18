@@ -2265,6 +2265,7 @@ const UISettings = {
           showToast('Đang đồng bộ Dropbox...', 'info');
           await window.dropboxService.sync();
           showToast('Đồng bộ Dropbox thành công!', 'success');
+          this.updateDropboxAccountUI();
           if (window.app && window.app.refreshAll) await window.app.refreshAll();
         } catch (e) {
           showToast('Đồng bộ Dropbox thất bại: ' + e.message, 'error');
@@ -2404,7 +2405,7 @@ const UISettings = {
           return;
         }
 
-        if (!window.dropboxService || !window.dropboxService.hasValidToken()) {
+        if (!window.dropboxService || (!window.dropboxService.hasValidToken() && !window.dropboxService.refreshToken)) {
           showToast('Vui lòng kết nối Dropbox trước khi chia sẻ', 'warning');
           return;
         }
@@ -2610,7 +2611,7 @@ const UISettings = {
             const sService = window.serverSyncService;
             if (sService && sService.token && sService.activeVaultId) {
               window.SyncCoordinator.setStatus('synced', sService.getTargetLabel());
-            } else if (window.dropboxService && window.dropboxService.hasValidToken()) {
+            } else if (window.dropboxService && (window.dropboxService.isAutoSyncEnabled() || window.dropboxService.hasValidToken())) {
               window.SyncCoordinator.setStatus('synced', window.dropboxService.getTargetLabel());
             } else {
               window.SyncCoordinator.setStatus('idle', 'Bộ nhớ trình duyệt (IndexedDB)');

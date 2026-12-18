@@ -1,4 +1,4 @@
-const CACHE_NAME = 'sothuchi-pwa-v3.4.3';
+const CACHE_NAME = 'sothuchi-pwa-v3.4.5';
 
 const PRECACHE_ASSETS = [
   './',

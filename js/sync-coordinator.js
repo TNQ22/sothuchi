@@ -12,24 +12,83 @@ class SyncCoordinator {
     this.lastError = null;
     this.debounceTimer = null;
     this.isPopoverOpen = false;
+    this._listenersBound = false;
 
     this.init();
+  }
+
+  getDb() {
+    if (typeof db !== 'undefined' && db && db.settings) return db;
+    if (typeof window !== 'undefined' && window.db && window.db.settings) return window.db;
+    return null;
+  }
+
+  persistLastSync(time, target) {
+    const database = this.getDb();
+    if (!database) return;
+    if (time) {
+      database.settings.put({ key: 'lastSyncSuccessTime', value: time }).catch(() => {});
+    }
+    if (target) {
+      database.settings.put({ key: 'lastSyncTargetName', value: target }).catch(() => {});
+    }
   }
 
   async init() {
     // Tải cấu hình và lịch sử đồng bộ gần nhất từ database
     try {
-      if (window.db && window.db.settings) {
-        const lastTime = await db.settings.get('lastSyncSuccessTime');
-        const lastTarget = await db.settings.get('lastSyncTargetName');
+      const database = this.getDb();
+      if (database) {
+        const lastTime = await database.settings.get('lastSyncSuccessTime');
+        const lastTarget = await database.settings.get('lastSyncTargetName');
+        const connectedServices = this.getConnectedServices(false);
+        const isValidTarget = (t) => !!(t && t !== 'Nội bộ máy' && !t.includes('IndexedDB') && !t.includes('trình duyệt'));
+
         if (lastTime && lastTime.value) {
           this.lastSyncTime = lastTime.value;
-          this.lastSyncTarget = lastTarget ? lastTarget.value : 'Đám mây';
-          this.status = 'synced';
+          if (lastTarget && isValidTarget(lastTarget.value)) {
+            this.lastSyncTarget = lastTarget.value;
+          } else if (connectedServices.length > 0) {
+            this.lastSyncTarget = connectedServices.map(s => s.name).join(', ');
+          } else {
+            this.lastSyncTarget = 'Đám mây';
+          }
+          if (this.status === 'idle') {
+            this.status = 'synced';
+          }
         } else {
-          // Fallback kiểm tra lastSyncTime từ Google Drive / Dropbox nếu có
-          const gdLastSync = await db.settings.get('lastSyncTime');
-          if (gdLastSync && gdLastSync.value) {
+          // Fallback kiểm tra mốc đồng bộ gần nhất từ các dịch vụ đang bật/kết nối (Dropbox, Máy chủ riêng, Google Drive)
+          const [dbxLastSync, srvLastSync, gdLastSync] = await Promise.all([
+            database.settings.get('dropboxLastSyncTime'),
+            database.settings.get('syncServerLastSyncTime'),
+            database.settings.get('lastSyncTime')
+          ]);
+
+          const hasDbx = connectedServices.some(s => s.id === 'dropbox');
+          const hasSrv = connectedServices.some(s => s.id === 'custom-server');
+          const hasGd = connectedServices.some(s => s.id === 'google-drive');
+
+          if (hasDbx && (dbxLastSync?.value || gdLastSync?.value)) {
+            this.lastSyncTime = dbxLastSync?.value || gdLastSync.value;
+            this.lastSyncTarget = 'Dropbox';
+            this.status = 'synced';
+          } else if (hasSrv && srvLastSync?.value) {
+            this.lastSyncTime = srvLastSync.value;
+            this.lastSyncTarget = connectedServices.find(s => s.id === 'custom-server')?.name || 'Máy chủ riêng';
+            this.status = 'synced';
+          } else if (hasGd && gdLastSync?.value) {
+            this.lastSyncTime = gdLastSync.value;
+            this.lastSyncTarget = 'Google Drive';
+            this.status = 'synced';
+          } else if (dbxLastSync && dbxLastSync.value) {
+            this.lastSyncTime = dbxLastSync.value;
+            this.lastSyncTarget = 'Dropbox';
+            this.status = 'synced';
+          } else if (srvLastSync && srvLastSync.value) {
+            this.lastSyncTime = srvLastSync.value;
+            this.lastSyncTarget = 'Máy chủ riêng';
+            this.status = 'synced';
+          } else if (gdLastSync && gdLastSync.value) {
             this.lastSyncTime = gdLastSync.value;
             this.lastSyncTarget = 'Google Drive';
             this.status = 'synced';
@@ -50,6 +109,9 @@ class SyncCoordinator {
   }
 
   setupEventListeners() {
+    if (this._listenersBound) return;
+    this._listenersBound = true;
+
     // Lắng nghe sự kiện bắt đầu đồng bộ
     window.addEventListener('sync-start', (e) => {
       this.setStatus('syncing', e.detail?.target || 'Đám mây');
@@ -57,16 +119,13 @@ class SyncCoordinator {
 
     // Lắng nghe sự kiện đồng bộ thành công
     window.addEventListener('sync-success', (e) => {
-      this.lastSyncTime = new Date().toISOString();
+      this.lastSyncTime = e.detail?.time || new Date().toISOString();
       this.lastSyncTarget = e.detail?.target || this.lastSyncTarget || 'Đám mây';
       this.lastError = null;
       this.setStatus('synced', this.lastSyncTarget);
 
       // Lưu lại vào DB để giữ trạng thái sau khi F5/tải lại trang
-      if (window.db && window.db.settings) {
-        db.settings.put({ key: 'lastSyncSuccessTime', value: this.lastSyncTime });
-        db.settings.put({ key: 'lastSyncTargetName', value: this.lastSyncTarget });
-      }
+      this.persistLastSync(this.lastSyncTime, this.lastSyncTarget);
     });
 
     // Lắng nghe sự kiện đồng bộ thất bại
@@ -299,10 +358,7 @@ class SyncCoordinator {
     if (anySuccess) {
       this.lastSyncTime = new Date().toISOString();
       this.lastSyncTarget = successNames.join(', ');
-      if (window.db && window.db.settings) {
-        db.settings.put({ key: 'lastSyncSuccessTime', value: this.lastSyncTime });
-        db.settings.put({ key: 'lastSyncTargetName', value: this.lastSyncTarget });
-      }
+      this.persistLastSync(this.lastSyncTime, this.lastSyncTarget);
     }
 
     if (anyError) {
@@ -535,16 +591,27 @@ class SyncCoordinator {
       }
     }
 
-    const isOnlyLocalDB = !hasServices || !this.lastSyncTarget || 
-      this.lastSyncTarget === 'Nội bộ máy' || 
-      this.lastSyncTarget.includes('IndexedDB') || 
-      this.lastSyncTarget.includes('trình duyệt');
+    let displayTarget = this.lastSyncTarget;
+    if (hasServices && (!displayTarget || displayTarget === 'Nội bộ máy' || displayTarget.includes('IndexedDB') || displayTarget.includes('trình duyệt'))) {
+      if (this.lastSyncTime) {
+        const connected = this.getConnectedServices(false);
+        if (connected.length > 0) {
+          displayTarget = connected.map(s => s.name).join(', ');
+          this.lastSyncTarget = displayTarget;
+        }
+      }
+    }
+
+    const isOnlyLocalDB = !hasServices || !displayTarget || 
+      displayTarget === 'Nội bộ máy' || 
+      displayTarget.includes('IndexedDB') || 
+      displayTarget.includes('trình duyệt');
 
     if (targetEl) {
       if (isOnlyLocalDB) {
         targetEl.innerHTML = '<span style="color: var(--text-secondary); font-size: 0.8rem;">Bộ nhớ trình duyệt (IndexedDB)</span>';
       } else {
-        targetEl.textContent = this.lastSyncTarget;
+        targetEl.textContent = displayTarget;
       }
     }
 
@@ -661,10 +728,7 @@ class SyncCoordinator {
     if (successes.length > 0) {
       this.lastSyncTime = new Date().toISOString();
       this.lastSyncTarget = successes.map(s => s.name).join(', ');
-      if (window.db && window.db.settings) {
-        db.settings.put({ key: 'lastSyncSuccessTime', value: this.lastSyncTime });
-        db.settings.put({ key: 'lastSyncTargetName', value: this.lastSyncTarget });
-      }
+      this.persistLastSync(this.lastSyncTime, this.lastSyncTarget);
     }
 
     if (failures.length > 0) {

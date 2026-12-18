@@ -855,6 +855,10 @@ class GoogleDriveSync {
     await db.settings.delete('googleDriveSharedFileMap');
     await db.settings.put({ key: 'autoSyncEnabled', value: false });
 
+    if (window.ShareServiceUtils) {
+      await window.ShareServiceUtils.cleanupOwnedSharesForService('google-drive');
+    }
+
     window.dispatchEvent(new CustomEvent('google-profile-updated', { detail: null }));
   }
 
@@ -1724,7 +1728,8 @@ class GoogleDriveSync {
   }
 
   // Thuật toán Merge: Last-Write-Wins dựa vào updatedAt
-  async mergeDatabases(remoteData) {
+  async mergeDatabases(remoteData, options = {}) {
+    const syncServiceName = options.service || 'google-drive';
     const SYNCABLE_SETTINGS_KEYS = [
       'budget_mode',
       'budget_applicable_accounts',
@@ -2060,25 +2065,34 @@ class GoogleDriveSync {
       await window.recalculateAccountBalances();
     }
 
-    // Tự động khôi phục / cập nhật projection sở hữu cho các ví được chia sẻ (isShared: 1)
-    try {
-      const ownedSetting = await db.settings.get('syncOwnedSharedProjections');
-      let ownedList = (ownedSetting && Array.isArray(ownedSetting.value)) ? [...ownedSetting.value] : [];
-      let ownedChanged = false;
-      const currentAccounts = await db.accounts.toArray();
-      for (const a of currentAccounts) {
-        if (!a._isSharedItem && (a.isShared === 1 || a.isShared === true)) {
-          const exists = ownedList.some(x => x && x.itemType === 'account' && String(x.itemId) === String(a.id));
-          if (!exists) {
-            ownedList.push({ itemType: 'account', itemId: String(a.id), service: 'google-drive' });
-            ownedChanged = true;
+    // Tự động khôi phục / cập nhật projection sở hữu CHỈ KHI đang đồng bộ trực tiếp bằng Google Drive
+    // và mục đó thực sự có file chia sẻ trên Google Drive (tránh gán nhầm 'google-drive' khi đồng bộ Dropbox)
+    if (syncServiceName === 'google-drive' && this.isConnected) {
+      try {
+        const ownedSetting = await db.settings.get('syncOwnedSharedProjections');
+        let ownedList = (ownedSetting && Array.isArray(ownedSetting.value)) ? [...ownedSetting.value] : [];
+        let ownedChanged = false;
+        const currentAccounts = await db.accounts.toArray();
+        for (const a of currentAccounts) {
+          if (!a._isSharedItem && (a.isShared === 1 || a.isShared === true)) {
+            const exists = ownedList.some(x => x && x.itemType === 'account' && String(x.itemId) === String(a.id) && x.service === 'google-drive');
+            if (!exists) {
+              const gFileId = await this.getSharedFileId('account', a.id);
+              if (gFileId) {
+                ownedList.push({ itemType: 'account', itemId: String(a.id), fileId: gFileId, service: 'google-drive' });
+                ownedChanged = true;
+              }
+            }
           }
         }
-      }
-      if (ownedChanged) {
-        await db.settings.put({ key: 'syncOwnedSharedProjections', value: ownedList });
-      }
-    } catch (_) {}
+        if (ownedChanged) {
+          await db.settings.put({ key: 'syncOwnedSharedProjections', value: ownedList });
+          if (window.ShareServiceUtils) {
+            window.ShareServiceUtils.setOwnedSharedProjectionsCache(ownedList);
+          }
+        }
+      } catch (_) {}
+    }
 
     // Đồng bộ đầy đủ tất cả tài khoản và giao dịch lên đám mây
     return {

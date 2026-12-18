@@ -100,30 +100,21 @@ const UIAccounts = {
     `;
   },
 
-  getMiniShareIndicatorHtml(a) {
+  isItemActivelySharedByMe(item, itemType = 'account') {
+    if (window.ShareServiceUtils) {
+      return window.ShareServiceUtils.isItemActivelySharedByMe(item, itemType, this._cachedOwnedProjections || null);
+    }
+    return Boolean(item && !item._isSharedItem && (item.isShared === 1 || item.isShared === true));
+  },
+
+  getMiniShareIndicatorHtml(a, options = {}) {
     if (!a) return '';
-    const isSharedItem = !!a._isSharedItem;
-    let isSharedByMe = a.isShared === 1 || a.isShared === true;
-
-    // Kiểm tra tính khả dụng thực tế của cờ chia sẻ tài khoản cá nhân:
-    if (isSharedByMe && !isSharedItem) {
-      const sService = window.serverSyncService;
-      const gService = window.googleDriveService;
-      const isServerActive = Boolean(sService && sService.token && sService.serverUrl && sService.userProfile && sService.autoSync !== false);
-      const isDriveActive = Boolean(gService && gService.isConnected && gService.autoSync !== false);
-
-      // Chỉ tắt hiển thị badge nếu người dùng KHÔNG kết nối bất kỳ dịch vụ đồng bộ nào (cả Server và Drive đều ngắt)
-      if (!isServerActive && !isDriveActive) {
-        isSharedByMe = false;
-      }
-    }
-
-    const shareSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" style="width: 8px; height: 8px; display: block;"><circle cx="18" cy="5" r="3"></circle><circle cx="6" cy="12" r="3"></circle><circle cx="18" cy="19" r="3"></circle><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"></line><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"></line></svg>';
-    if (isSharedItem) {
-      return `<div class="mini-share-indicator shared" title="Tài khoản được chia sẻ">${shareSvg}</div>`;
-    }
-    if (isSharedByMe) {
-      return `<div class="mini-share-indicator owner" title="Tài khoản đang chia sẻ">${shareSvg}</div>`;
+    if (window.ShareServiceUtils) {
+      return window.ShareServiceUtils.renderMiniShareIndicator(a, {
+        useCssClassOnly: options.useCssClassOnly !== undefined ? options.useCssClassOnly : true,
+        ownedProjections: this._cachedOwnedProjections || null,
+        ...options
+      });
     }
     return '';
   },
@@ -173,12 +164,21 @@ const UIAccounts = {
       if (typeof db === 'undefined' || !db.accounts) return;
       const sService = window.serverSyncService;
       const gService = window.googleDriveService;
+      const dService = window.dropboxService;
 
-      const isServerAvailable = Boolean(sService && sService.token && sService.serverUrl && sService.autoSync !== false);
-      const isDriveAvailable = Boolean(gService && gService.isConnected && gService.autoSync !== false);
+      const states = window.ShareServiceUtils
+        ? window.ShareServiceUtils.getServiceConnectionStates()
+        : {
+            server: { loggedIn: Boolean(sService && sService.token && sService.serverUrl) },
+            'google-drive': { loggedIn: Boolean(gService && gService.isConnected) },
+            dropbox: { loggedIn: Boolean(dService && (dService.accessToken || dService.refreshToken || dService.userProfile)) }
+          };
+
+      const isServerLoggedIn = Boolean(states.server?.loggedIn);
+      const isDriveLoggedIn = Boolean(states['google-drive']?.loggedIn);
+      const isDropboxLoggedIn = Boolean(states.dropbox?.loggedIn);
 
       const allAccs = await db.accounts.toArray();
-      const personalAccs = allAccs.filter(a => !a.isDeleted && !a._isSharedItem && (a.isShared === 1 || a.isShared === true));
       const personalAccIds = new Set(allAccs.filter(a => !a.isDeleted && !a._isSharedItem).map(a => String(a.id)));
 
       const ownedSetting = await db.settings.get('syncOwnedSharedProjections');
@@ -211,41 +211,65 @@ const UIAccounts = {
         changed = true;
       }
 
-      // 1. Nếu Máy Chủ Riêng đã ngắt kết nối: loại bỏ toàn bộ projection thuộc về server
-      if (!isServerAvailable) {
-        const prevLen = currentOwnedList.length;
-        currentOwnedList = currentOwnedList.filter(x => x && x.service && x.service !== 'server');
-        if (currentOwnedList.length !== prevLen) {
-          changed = true;
-        }
+      // 1. Loại bỏ projection thuộc các dịch vụ đã đăng xuất / ngắt kết nối hoàn toàn
+      const prevLen = currentOwnedList.length;
+      currentOwnedList = currentOwnedList.filter(x => {
+        if (!x) return false;
+        const svc = x.service || 'server';
+        if (svc === 'server') return isServerLoggedIn;
+        if (svc === 'google-drive') return isDriveLoggedIn;
+        if (svc === 'dropbox') return isDropboxLoggedIn;
+        return false;
+      });
+      if (currentOwnedList.length !== prevLen) {
+        changed = true;
       }
 
-      this._cachedOwnedProjections = currentOwnedList;
+      // 2. Chỉ khôi phục projection còn thiếu nếu dịch vụ tương ứng thực sự đang kết nối VÀ có file chia sẻ hợp lệ
+      const repairTargets = [
+        { type: 'account', table: db.accounts },
+        { type: 'savings', table: db.savings },
+        { type: 'accumulation', table: db.accumulations },
+        { type: 'loan', table: db.loans },
+        { type: 'asset', table: db.assets }
+      ];
 
-      for (const acc of personalAccs) {
-        // Đảm bảo ví đang có cờ chia sẻ (isShared: 1) được ghi nhận đầy đủ vào projection sở hữu
-        const exists = currentOwnedList.some(x => x.itemType === 'account' && String(x.itemId) === String(acc.id));
-        if (!exists) {
-          const svc = isServerAvailable ? 'server' : (isDriveAvailable ? 'google-drive' : 'google-drive');
-          currentOwnedList.push({ itemType: 'account', itemId: String(acc.id), service: svc });
-          changed = true;
-        }
-      }
+      const now = Date.now();
+      for (const { type, table } of repairTargets) {
+        if (!table) continue;
+        const sharedItems = (await table.toArray()).filter(
+          item => !item.isDeleted && !item._isSharedItem && (item.isShared === 1 || item.isShared === true)
+        );
 
-      // Đảm bảo cờ chia sẻ cho Sổ Tiết Kiệm nếu có
-      if (db.savings) {
-        const personalSavings = (await db.savings.toArray()).filter(s => !s.isDeleted && !s._isSharedItem && (s.isShared === 1 || s.isShared === true));
-        for (const s of personalSavings) {
-          const exists = currentOwnedList.some(x => x.itemType === 'savings' && String(x.itemId) === String(s.id));
-          if (!exists) {
-            const svc = isServerAvailable ? 'server' : (isDriveAvailable ? 'google-drive' : 'google-drive');
-            currentOwnedList.push({ itemType: 'savings', itemId: String(s.id), service: svc });
+        for (const item of sharedItems) {
+          if (isDriveLoggedIn && gService && typeof gService.getSharedFileId === 'function') {
+            const gFileId = await gService.getSharedFileId(type, item.id);
+            if (gFileId && !currentOwnedList.some(x => x.itemType === type && String(x.itemId) === String(item.id) && x.service === 'google-drive')) {
+              currentOwnedList.push({ itemType: type, itemId: String(item.id), fileId: gFileId, service: 'google-drive' });
+              changed = true;
+            }
+          }
+          if (isDropboxLoggedIn && dService && typeof dService.getSharedFileId === 'function') {
+            const dFileId = await dService.getSharedFileId(type, item.id);
+            if (dFileId && !currentOwnedList.some(x => x.itemType === type && String(x.itemId) === String(item.id) && x.service === 'dropbox')) {
+              currentOwnedList.push({ itemType: type, itemId: String(item.id), fileId: dFileId, service: 'dropbox' });
+              changed = true;
+            }
+          }
+
+          // Nếu không còn projection nào trên bất kỳ dịch vụ nào (và không có Server đang đăng nhập chờ audit) -> dọn sạch cờ isShared
+          const hasAnyProjection = currentOwnedList.some(x => x.itemType === type && String(x.itemId) === String(item.id));
+          if (!hasAnyProjection && !isServerLoggedIn) {
+            await table.update(item.id, { isShared: 0, updatedAt: now });
             changed = true;
           }
         }
       }
 
       this._cachedOwnedProjections = currentOwnedList;
+      if (window.ShareServiceUtils) {
+        window.ShareServiceUtils.setOwnedSharedProjectionsCache(currentOwnedList);
+      }
 
       if (changed) {
         if (db.settings) {
@@ -281,6 +305,7 @@ const UIAccounts = {
     window.addEventListener('server-connection-changed', triggerClean);
     window.addEventListener('google-profile-updated', triggerClean);
     window.addEventListener('google-auth-changed', triggerClean);
+    window.addEventListener('dropbox-profile-updated', triggerClean);
 
     const accForm = document.getElementById('account-form');
     if (accForm) {
@@ -594,9 +619,13 @@ const UIAccounts = {
     const info = iconMap[acc.type] || { icon: acc.icon || 'wallet', color: acc.color || '#4f46e5', label: 'Tài khoản' };
     const iconName = acc.icon || info.icon;
 
+    if (window.ShareServiceUtils) {
+      this._cachedOwnedProjections = await window.ShareServiceUtils.loadOwnedSharedProjections();
+    }
+
     // Header info
     const isSharedItem = !!acc._isSharedItem;
-    const isSharedByMe = acc.isShared === 1 || acc.isShared === true;
+    const isSharedByMe = !isSharedItem && this.isItemActivelySharedByMe(acc, 'account');
     const miniShareHtml = this.getMiniShareIndicatorHtml(acc);
 
     const iconEl = document.getElementById('action-sheet-acc-icon');
@@ -1951,6 +1980,10 @@ const UIAccounts = {
   },
 
   async moveAccount(id, direction) {
+    if (window.ShareServiceUtils) {
+      this._cachedOwnedProjections = await window.ShareServiceUtils.loadOwnedSharedProjections();
+    }
+
     const accounts = await db.accounts.where('isDeleted').equals(0).toArray();
     accounts.sort((a, b) => (a.order ?? a.id) - (b.order ?? b.id));
 
@@ -1986,6 +2019,10 @@ const UIAccounts = {
 
   async reorderAccounts(fromId, toId, position = 'before') {
     if (fromId === toId) return;
+    if (window.ShareServiceUtils) {
+      this._cachedOwnedProjections = await window.ShareServiceUtils.loadOwnedSharedProjections();
+    }
+
     const accounts = await db.accounts.where('isDeleted').equals(0).toArray();
     accounts.sort((a, b) => {
       const oA = a.order !== undefined && a.order !== null ? a.order : 999;
@@ -2393,6 +2430,10 @@ const UIAccounts = {
 
     if (modal) modal.classList.add('open');
 
+    if (window.ShareServiceUtils) {
+      this._cachedOwnedProjections = await window.ShareServiceUtils.loadOwnedSharedProjections();
+    }
+
     const accounts = await db.accounts.where('isDeleted').equals(0).toArray();
     accounts.sort((a, b) => (a.order ?? a.id) - (b.order ?? b.id));
     this._currentPickerAccounts = accounts;
@@ -2428,7 +2469,7 @@ const UIAccounts = {
       const balanceStr = new Intl.NumberFormat('vi-VN').format(acc.balance) + curSym;
       const balanceColor = acc.balance >= 0 ? '#10b981' : '#ef4444';
       const isSharedItem = !!acc._isSharedItem;
-      const isSharedByMe = !isSharedItem && (acc.isShared === 1 || acc.isShared === true);
+      const isSharedByMe = !isSharedItem && this.isItemActivelySharedByMe(acc, 'account');
       const isEditor = isSharedItem ? (acc._sharedRole === 'editor') : true;
       const isReadOnly = isSharedItem && !isEditor;
       const isForbidden = (forbidReadOnly && isReadOnly) || (isSharedItem && acc._needsPassword === 1);
@@ -2448,9 +2489,7 @@ const UIAccounts = {
         subParts.push(`<span style="color: var(--text-secondary); font-style: italic;">${escapeHTML(acc.description.trim())}</span>`);
       }
 
-      const miniShareIndicator = isSharedItem
-        ? `<div class="mini-share-indicator shared" style="position: absolute; bottom: -2px; right: -2px; width: 14px; height: 14px; border-radius: 50%; background: #3b82f6; color: #fff; display: flex; align-items: center; justify-content: center; border: 1.5px solid var(--bg-card); font-size: 8px;" title="Được chia sẻ"><i data-lucide="share-2" style="width: 8px; height: 8px;"></i></div>`
-        : (isSharedByMe ? `<div class="mini-share-indicator owner" style="position: absolute; bottom: -2px; right: -2px; width: 14px; height: 14px; border-radius: 50%; background: #10b981; color: #fff; display: flex; align-items: center; justify-content: center; border: 1.5px solid var(--bg-card); font-size: 8px;" title="Đang chia sẻ"><i data-lucide="share-2" style="width: 8px; height: 8px;"></i></div>` : '');
+      const miniShareIndicator = this.getMiniShareIndicatorHtml(acc, { useCssClassOnly: false, size: 14, svgSize: 8 });
 
       const hasSubRow = !!shareBadge || subParts.length > 0 || !!acc._needsPassword;
 
@@ -2702,6 +2741,10 @@ const UIAccounts = {
     this.setDateInputValue('settle-saving-date-input', new Date().toISOString().split('T')[0]);
 
     // Populate target accounts with real logos
+    if (window.ShareServiceUtils) {
+      this._cachedOwnedProjections = await window.ShareServiceUtils.loadOwnedSharedProjections();
+    }
+
     const accounts = await db.accounts.where('isDeleted').equals(0).toArray();
     accounts.sort((a, b) => (a.order ?? a.id) - (b.order ?? b.id));
     const active = accounts.filter(a => !a.isArchived);
@@ -3932,6 +3975,10 @@ const UIAccounts = {
     this.setDateInputValue('liquidate-asset-date-input', new Date().toISOString().split('T')[0]);
 
     // Populate target accounts with real logos
+    if (window.ShareServiceUtils) {
+      this._cachedOwnedProjections = await window.ShareServiceUtils.loadOwnedSharedProjections();
+    }
+
     const accounts = await db.accounts.where('isDeleted').equals(0).toArray();
     accounts.sort((a, b) => (a.order ?? a.id) - (b.order ?? b.id));
     const active = accounts.filter(a => !a.isArchived);
@@ -5807,7 +5854,7 @@ const UIAccounts = {
     };
     const info = iconMap[a.type] || { icon: a.icon || 'wallet', color: a.color || '#4f46e5', label: 'Tài khoản' };
     const isSharedItem = !!a._isSharedItem;
-    const isSharedByMe = a.isShared === 1 || a.isShared === true;
+    const isSharedByMe = !isSharedItem && this.isItemActivelySharedByMe(a, 'account');
     const miniShareHtml = this.getMiniShareIndicatorHtml(a);
 
     return `
@@ -6842,22 +6889,27 @@ const UIAccounts = {
     }
 
     // Tải và cache danh sách projections chia sẻ hiện tại
-    try {
-      const ownedSetting = await db.settings.get('syncOwnedSharedProjections');
-      this._cachedOwnedProjections = (ownedSetting && Array.isArray(ownedSetting.value)) ? ownedSetting.value : [];
-    } catch (_) {
-      this._cachedOwnedProjections = [];
+    if (window.ShareServiceUtils) {
+      this._cachedOwnedProjections = await window.ShareServiceUtils.loadOwnedSharedProjections(true);
+    } else {
+      try {
+        const ownedSetting = await db.settings.get('syncOwnedSharedProjections');
+        this._cachedOwnedProjections = (ownedSetting && Array.isArray(ownedSetting.value)) ? ownedSetting.value : [];
+      } catch (_) {
+        this._cachedOwnedProjections = [];
+      }
     }
 
-    // Tự động kiểm tra và làm sạch cờ isShared nếu tài khoản không còn ai được chia sẻ trên server hoặc drive
-    const sService = window.serverSyncService;
-    const gService = window.googleDriveService;
-    const isServerActive = Boolean(sService && sService.token && sService.serverUrl && sService.autoSync !== false);
-    const isDriveActive = Boolean(gService && gService.isConnected && gService.autoSync !== false);
+    // Tự động kiểm tra và làm sạch cờ isShared nếu tài khoản không còn được chia sẻ trên bất kỳ dịch vụ nào
+    const states = window.ShareServiceUtils ? window.ShareServiceUtils.getServiceConnectionStates() : null;
+    const isAnyServiceActive = states
+      ? Boolean(states.server.active || states['google-drive'].active || states.dropbox.active)
+      : false;
 
     const hasSharedPersonal = accounts.some(a => !a._isSharedItem && (a.isShared === 1 || a.isShared === true));
-    if (!this._cleaningShares && (isServerActive || isDriveActive || hasSharedPersonal)) {
-      if (hasSharedPersonal) {
+    const hasOwnedProjections = Array.isArray(this._cachedOwnedProjections) && this._cachedOwnedProjections.length > 0;
+    if (!this._cleaningShares && (isAnyServiceActive || hasSharedPersonal || hasOwnedProjections)) {
+      if (hasSharedPersonal || hasOwnedProjections) {
         this._cleaningShares = true;
         this.cleanAllFalseSharedAccounts(false).catch(() => {}).finally(() => {
           this._cleaningShares = false;
@@ -6957,7 +7009,7 @@ const UIAccounts = {
         const info = iconMap[a.type] || { icon: a.icon || 'wallet', color: a.color || '#4f46e5', label: 'Tài khoản' };
         const iconName = a.icon || info.icon;
         const isSharedItem = !!a._isSharedItem;
-        const isSharedByMe = a.isShared === 1 || a.isShared === true;
+        const isSharedByMe = !isSharedItem && this.isItemActivelySharedByMe(a, 'account');
         const miniShareHtml = this.getMiniShareIndicatorHtml(a);
 
         html += `
@@ -7024,7 +7076,7 @@ const UIAccounts = {
           const info = iconMap[a.type] || { icon: a.icon || 'wallet', color: a.color || '#4f46e5', label: 'Tài khoản' };
           const iconName = a.icon || info.icon;
           const isSharedItem = !!a._isSharedItem;
-          const isSharedByMe = a.isShared === 1 || a.isShared === true;
+          const isSharedByMe = !isSharedItem && this.isItemActivelySharedByMe(a, 'account');
           const miniShareHtml = this.getMiniShareIndicatorHtml(a);
 
           archHtml += `

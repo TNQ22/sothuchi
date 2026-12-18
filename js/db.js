@@ -25,6 +25,7 @@ function getNowTimestamp() {
 }
 
 const db = new Dexie('SoThuChiDB');
+if (typeof window !== 'undefined') window.db = db;
 
 // Define Schema Version 1
 db.version(1).stores({
@@ -2006,6 +2007,9 @@ async function wipeAndResetLocalDatabase(options = {}) {
     // Xoá các mốc đồng bộ lưu trong settings (BẢO LƯU syncLeftSharedItems để không bị nạp lại các mục chia sẻ đã rời khỏi)
     await db.settings.delete('syncServerLastSyncTime');
     await db.settings.delete('lastSyncTime');
+    await db.settings.delete('dropboxLastSyncTime');
+    await db.settings.delete('lastSyncSuccessTime');
+    await db.settings.delete('lastSyncTargetName');
     await db.settings.delete('syncServerActiveVaultId');
     await db.settings.delete('syncOwnedSharedProjections');
     await db.settings.delete('googleDriveReceivedFiles');
@@ -2148,4 +2152,207 @@ window.deleteTrip = deleteTrip;
 window.getTripTransactions = getTripTransactions;
 window.getSplits = getSplits;
 window.saveSplit = saveSplit;
+
+/* ==================== CHUẨN HÓA TRẠNG THÁI CHIA SẺ THEO DỊCH VỤ ĐỒNG BỘ ==================== */
+const ShareServiceUtils = {
+  _ownedProjectionsCache: null,
+  _listenerBound: false,
+
+  _ensureListener() {
+    if (this._listenerBound || typeof window === 'undefined') return;
+    this._listenerBound = true;
+    window.addEventListener('shared-items-updated', () => {
+      this._ownedProjectionsCache = null;
+    });
+  },
+
+  /**
+   * Trả về trạng thái đăng nhập (loggedIn) và sẵn sàng hoạt động (active: autoSync !== false)
+   * cho cả 3 dịch vụ đồng bộ hiện tại: server, google-drive, dropbox.
+   */
+  getServiceConnectionStates() {
+    const sService = window.serverSyncService;
+    const gService = window.googleDriveService;
+    const dService = window.dropboxService;
+
+    const serverLoggedIn = Boolean(sService && sService.serverUrl && sService.token);
+    const driveLoggedIn = Boolean(
+      gService && (
+        gService.isConnected ||
+        gService.accessToken ||
+        (gService.workerUrl && gService.refreshToken) ||
+        gService.userProfile
+      )
+    );
+    const dropboxLoggedIn = Boolean(
+      dService && (
+        dService.accessToken ||
+        dService.refreshToken ||
+        dService.userProfile
+      )
+    );
+
+    return {
+      server: {
+        loggedIn: serverLoggedIn,
+        active: serverLoggedIn && sService.autoSync !== false
+      },
+      'google-drive': {
+        loggedIn: driveLoggedIn,
+        active: driveLoggedIn && gService.autoSync !== false
+      },
+      dropbox: {
+        loggedIn: dropboxLoggedIn,
+        active: dropboxLoggedIn && dService.autoSync !== false
+      }
+    };
+  },
+
+  isServiceLoggedIn(serviceName) {
+    const states = this.getServiceConnectionStates();
+    const key = serviceName || 'server';
+    return Boolean(states[key]?.loggedIn);
+  },
+
+  isServiceActive(serviceName) {
+    const states = this.getServiceConnectionStates();
+    const key = serviceName || 'server';
+    return Boolean(states[key]?.active);
+  },
+
+  async loadOwnedSharedProjections(forceRefresh = false) {
+    this._ensureListener();
+    if (!forceRefresh && Array.isArray(this._ownedProjectionsCache)) {
+      return this._ownedProjectionsCache;
+    }
+    try {
+      if (typeof db !== 'undefined' && db.settings) {
+        const setting = await db.settings.get('syncOwnedSharedProjections');
+        this._ownedProjectionsCache = (setting && Array.isArray(setting.value)) ? [...setting.value] : [];
+      } else {
+        this._ownedProjectionsCache = [];
+      }
+    } catch (_) {
+      this._ownedProjectionsCache = [];
+    }
+    return this._ownedProjectionsCache;
+  },
+
+  getOwnedSharedProjectionsSync() {
+    this._ensureListener();
+    return Array.isArray(this._ownedProjectionsCache) ? this._ownedProjectionsCache : null;
+  },
+
+  setOwnedSharedProjectionsCache(list) {
+    this._ensureListener();
+    this._ownedProjectionsCache = Array.isArray(list) ? [...list] : [];
+  },
+
+  /**
+   * Kiểm tra tài khoản/sổ cá nhân có thực sự đang được chia sẻ trên ít nhất 1 dịch vụ đang bật hay không.
+   * Nếu chỉ còn cờ isShared cũ từ một dịch vụ đã tắt hoặc đã ngắt kết nối -> trả về false.
+   */
+  isItemActivelySharedByMe(item, itemType = 'account', ownedProjections = null) {
+    if (!item || item._isSharedItem) return false;
+    if (!(item.isShared === 1 || item.isShared === true)) return false;
+
+    const states = this.getServiceConnectionStates();
+    const projections = Array.isArray(ownedProjections)
+      ? ownedProjections
+      : this.getOwnedSharedProjectionsSync();
+
+    if (Array.isArray(projections)) {
+      const itemProjs = projections.filter(
+        x => x && x.itemType === itemType && String(x.itemId) === String(item.id)
+      );
+      if (itemProjs.length > 0) {
+        return itemProjs.some(p => Boolean(states[p.service || 'server']?.active));
+      }
+      // Đã nạp danh sách projection nhưng mục này không thuộc bất kỳ dịch vụ nào
+      return false;
+    }
+
+    // Fallback khi cache projection chưa kịp nạp: chỉ hiện nếu có ít nhất 1 dịch vụ đang bật
+    return Boolean(states.server.active || states['google-drive'].active || states.dropbox.active);
+  },
+
+  /**
+   * Render badge icon share mini thống nhất cho cả tab Tài khoản, Ghi chép và các Picker.
+   */
+  renderMiniShareIndicator(item, options = {}) {
+    if (!item) return '';
+    const itemType = options.itemType || 'account';
+    const isSharedItem = !!item._isSharedItem;
+    const isSharedByMe = !isSharedItem && this.isItemActivelySharedByMe(item, itemType, options.ownedProjections || null);
+
+    if (!isSharedItem && !isSharedByMe) return '';
+
+    const size = options.size || 12;
+    const svgSize = options.svgSize || Math.max(6.5, Math.round((size * 0.56) * 10) / 10);
+    const shareSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${svgSize}" height="${svgSize}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" style="width: ${svgSize}px; height: ${svgSize}px; display: block;"><circle cx="18" cy="5" r="3"></circle><circle cx="6" cy="12" r="3"></circle><circle cx="18" cy="19" r="3"></circle><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"></line><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"></line></svg>`;
+
+    if (options.useCssClassOnly) {
+      return isSharedItem
+        ? `<div class="mini-share-indicator shared" title="${options.sharedTitle || 'Tài khoản được chia sẻ'}">${shareSvg}</div>`
+        : `<div class="mini-share-indicator owner" title="${options.ownerTitle || 'Tài khoản đang chia sẻ'}">${shareSvg}</div>`;
+    }
+
+    const extraStyle = options.extraStyle || '';
+    const bg = isSharedItem ? '#3b82f6' : '#10b981';
+    const cls = isSharedItem ? 'shared' : 'owner';
+    const title = isSharedItem ? (options.sharedTitle || 'Được chia sẻ') : (options.ownerTitle || 'Đang chia sẻ');
+
+    return `<div class="mini-share-indicator ${cls}" style="position: absolute; bottom: -2px; right: -2px; width: ${size}px; height: ${size}px; border-radius: 50%; background: ${bg}; color: #fff; display: flex; align-items: center; justify-content: center; border: 1.5px solid var(--bg-card); font-size: ${Math.max(6, Math.round(size * 0.55))}px; ${extraStyle}" title="${title}">${shareSvg}</div>`;
+  },
+
+  /**
+   * Dọn dẹp projection sở hữu thuộc dịch vụ vừa ngắt kết nối và tắt cờ isShared cho các mục
+   * không còn được chia sẻ trên bất kỳ dịch vụ nào khác.
+   */
+  async cleanupOwnedSharesForService(serviceName) {
+    if (typeof db === 'undefined' || !db.settings) return;
+    try {
+      const ownedSetting = await db.settings.get('syncOwnedSharedProjections');
+      let remaining = (ownedSetting && Array.isArray(ownedSetting.value)) ? [...ownedSetting.value] : [];
+      const prevLen = remaining.length;
+
+      remaining = remaining.filter(x => {
+        if (!x) return false;
+        const svc = x.service || 'server';
+        return svc !== serviceName;
+      });
+
+      if (remaining.length !== prevLen) {
+        await db.settings.put({ key: 'syncOwnedSharedProjections', value: remaining });
+      }
+      this.setOwnedSharedProjectionsCache(remaining);
+
+      const tables = [
+        { type: 'account', table: db.accounts },
+        { type: 'savings', table: db.savings },
+        { type: 'accumulation', table: db.accumulations },
+        { type: 'loan', table: db.loans },
+        { type: 'asset', table: db.assets }
+      ];
+      const now = Date.now();
+      for (const { type, table } of tables) {
+        if (!table) continue;
+        const list = (await table.toArray()).filter(item => !item._isSharedItem && (item.isShared === 1 || item.isShared === true));
+        for (const item of list) {
+          const stillShared = remaining.some(x => x.itemType === type && String(x.itemId) === String(item.id));
+          if (!stillShared) {
+            await table.update(item.id, { isShared: 0, updatedAt: now });
+          }
+        }
+      }
+
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('shared-items-updated', { detail: { action: 'cleanup', service: serviceName } }));
+      }
+    } catch (err) {
+      console.warn(`[ShareServiceUtils] Lỗi dọn dẹp chia sẻ cho dịch vụ ${serviceName}:`, err);
+    }
+  }
+};
+window.ShareServiceUtils = ShareServiceUtils;
 

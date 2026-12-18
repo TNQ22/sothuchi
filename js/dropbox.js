@@ -110,6 +110,10 @@ class DropboxSync {
     } catch (_) {}
   }
 
+  get isConnected() {
+    return Boolean(this.accessToken || this.refreshToken || this.userProfile);
+  }
+
   hasValidToken() {
     return !!(this.accessToken && (!this.tokenExpiresAt || Date.now() < this.tokenExpiresAt));
   }
@@ -117,6 +121,10 @@ class DropboxSync {
   setAutoSync(enabled) {
     this.autoSync = !!enabled;
     db.settings.put({ key: 'dropboxAutoSync', value: this.autoSync });
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('dropbox-profile-updated', { detail: { autoSync: this.autoSync } }));
+      window.dispatchEvent(new CustomEvent('shared-items-updated', { detail: { autoSync: this.autoSync, service: 'dropbox' } }));
+    }
   }
 
   isAutoSyncEnabled() {
@@ -545,6 +553,10 @@ class DropboxSync {
 
     const data = await res.json();
     this.accessToken = data.access_token;
+    if (data.refresh_token) {
+      this.refreshToken = data.refresh_token;
+      await db.settings.put({ key: 'dropboxRefreshToken', value: this.refreshToken });
+    }
     const expiresIn = data.expires_in || 14400;
     this.tokenExpiresAt = Date.now() + (expiresIn * 1000) - 120000;
 
@@ -600,6 +612,24 @@ class DropboxSync {
         }
       }
     }, 3 * 3600 * 1000);
+
+    if (!this._visibilityRefreshBound && typeof document !== 'undefined') {
+      this._visibilityRefreshBound = true;
+      document.addEventListener('visibilitychange', async () => {
+        if (document.visibilityState !== 'visible') return;
+        if (this.isAutoSyncEnabled() && !this.hasValidToken() && this.refreshToken) {
+          try {
+            await this.refreshAccessToken();
+            console.log('[Dropbox] Đã làm mới token khi quay lại ứng dụng!');
+          } catch (e) {
+            console.log('[Dropbox] Lỗi gia hạn token khi quay lại ứng dụng:', e.message);
+          }
+        }
+        if (window.SyncCoordinator && typeof window.SyncCoordinator.updateUI === 'function') {
+          window.SyncCoordinator.updateUI();
+        }
+      });
+    }
   }
 
   updateResolvedFilePath() {
@@ -804,7 +834,7 @@ class DropboxSync {
 
       let merged;
       if (window.googleDriveService && typeof window.googleDriveService.mergeDatabases === 'function') {
-        merged = await window.googleDriveService.mergeDatabases(remoteData ? remoteData.data : null);
+        merged = await window.googleDriveService.mergeDatabases(remoteData ? remoteData.data : null, { service: 'dropbox' });
       } else {
         merged = await this.mergeDatabases(remoteData ? remoteData.data : null);
       }
@@ -958,6 +988,19 @@ class DropboxSync {
     await db.settings.delete('dropboxUserProfile');
     await db.settings.delete('dropboxTokenExpiresAt');
     await db.settings.put({ key: 'dropboxAutoSync', value: false });
+
+    try {
+      const allSettings = await db.settings.toArray();
+      for (const s of allSettings) {
+        if (s && typeof s.key === 'string' && s.key.startsWith('dropboxSharedFile_')) {
+          await db.settings.delete(s.key);
+        }
+      }
+    } catch (_) {}
+
+    if (window.ShareServiceUtils) {
+      await window.ShareServiceUtils.cleanupOwnedSharesForService('dropbox');
+    }
 
     window.dispatchEvent(new CustomEvent('dropbox-profile-updated', { detail: null }));
   }

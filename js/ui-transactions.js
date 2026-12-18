@@ -71,6 +71,9 @@ const UITransactions = {
     if (this._initialized) return;
     this._initialized = true;
     this.bindEvents();
+    if (window.ShareServiceUtils) {
+      await window.ShareServiceUtils.loadOwnedSharedProjections();
+    }
     await this.loadCategories();
     await this.renderQuickCategories();
   },
@@ -198,15 +201,18 @@ const UITransactions = {
         </div>
       `;
 
+      const ownedProjs = window.ShareServiceUtils ? await window.ShareServiceUtils.loadOwnedSharedProjections() : null;
       for (const acc of active) {
         const isSelected = this.filterAccountId === acc.id;
         const balFormatted = new Intl.NumberFormat('vi-VN').format(acc.balance || 0) + 'đ';
         const balColor = (acc.balance || 0) >= 0 ? 'var(--income)' : 'var(--expense)';
         const isSharedItem = !!acc._isSharedItem;
-        const isSharedByMe = !isSharedItem && (acc.isShared === 1 || acc.isShared === true);
-        const miniShareIndicator = isSharedItem
-          ? `<div class="mini-share-indicator shared" style="position: absolute; bottom: -2px; right: -2px; width: 12px; height: 12px; border-radius: 50%; background: #3b82f6; color: #fff; display: flex; align-items: center; justify-content: center; border: 1.5px solid var(--bg-card); font-size: 7px;" title="Được chia sẻ"><i data-lucide="share-2" style="width: 7px; height: 7px;"></i></div>`
-          : (isSharedByMe ? `<div class="mini-share-indicator owner" style="position: absolute; bottom: -2px; right: -2px; width: 12px; height: 12px; border-radius: 50%; background: #10b981; color: #fff; display: flex; align-items: center; justify-content: center; border: 1.5px solid var(--bg-card); font-size: 7px;" title="Đang chia sẻ"><i data-lucide="share-2" style="width: 7px; height: 7px;"></i></div>` : '');
+        const isSharedByMe = !isSharedItem && (window.ShareServiceUtils
+          ? window.ShareServiceUtils.isItemActivelySharedByMe(acc, 'account', ownedProjs)
+          : (acc.isShared === 1 || acc.isShared === true));
+        const miniShareIndicator = window.ShareServiceUtils
+          ? window.ShareServiceUtils.renderMiniShareIndicator(acc, { size: 12, svgSize: 7, ownedProjections: ownedProjs })
+          : '';
 
         const logoBadge = (window.UIAccounts && typeof window.UIAccounts.renderLogoBadge === 'function')
           ? `<div style="position: relative; display: inline-flex;">${window.UIAccounts.renderLogoBadge(acc, 28)}${miniShareIndicator}</div>`
@@ -258,11 +264,15 @@ const UITransactions = {
       const acc = await db.accounts.get(Number(this.filterAccountId));
       if (acc) {
         nameEl.textContent = acc.name;
-        const isSharedItem = !!acc._isSharedItem;
-        const isSharedByMe = !isSharedItem && (acc.isShared === 1 || acc.isShared === true);
-        const miniShareIndicator = isSharedItem
-          ? `<div class="mini-share-indicator shared" style="position: absolute; bottom: -2px; right: -2px; width: 11px; height: 11px; border-radius: 50%; background: #3b82f6; color: #fff; display: flex; align-items: center; justify-content: center; border: 1.5px solid var(--bg-card); font-size: 6px; box-shadow: 0 1px 2px rgba(0,0,0,0.3); z-index: 2;" title="Được chia sẻ"><i data-lucide="share-2" style="width: 6.5px; height: 6.5px;"></i></div>`
-          : (isSharedByMe ? `<div class="mini-share-indicator owner" style="position: absolute; bottom: -2px; right: -2px; width: 11px; height: 11px; border-radius: 50%; background: #10b981; color: #fff; display: flex; align-items: center; justify-content: center; border: 1.5px solid var(--bg-card); font-size: 6px; box-shadow: 0 1px 2px rgba(0,0,0,0.3); z-index: 2;" title="Đang chia sẻ"><i data-lucide="share-2" style="width: 6.5px; height: 6.5px;"></i></div>` : '');
+        const ownedProjs = window.ShareServiceUtils ? await window.ShareServiceUtils.loadOwnedSharedProjections() : null;
+        const miniShareIndicator = window.ShareServiceUtils
+          ? window.ShareServiceUtils.renderMiniShareIndicator(acc, {
+              size: 11,
+              svgSize: 6.5,
+              extraStyle: 'box-shadow: 0 1px 2px rgba(0,0,0,0.3); z-index: 2;',
+              ownedProjections: ownedProjs
+            })
+          : '';
 
         if (iconEl && window.UIAccounts && typeof window.UIAccounts.renderLogoBadge === 'function') {
           iconEl.innerHTML = `<div style="position: relative; display: inline-flex; align-items: center; justify-content: center;">${window.UIAccounts.renderLogoBadge(acc, 20)}${miniShareIndicator}</div>`;
@@ -507,6 +517,23 @@ const UITransactions = {
   bindEvents() {
     if (this._eventsBound) return;
     this._eventsBound = true;
+
+    const refreshShareDisplays = () => {
+      this.updateHeaderAccountDisplay();
+      this.updateSelectedAccountDisplay();
+      this.updateSelectedToAccountDisplay();
+      const fromSelect = document.getElementById('tx-account-select');
+      const toSelect = document.getElementById('tx-to-account-select');
+      if (fromSelect) {
+        this.populateAccounts(fromSelect.value || null, toSelect ? toSelect.value || null : null);
+      }
+    };
+    window.addEventListener('shared-items-updated', refreshShareDisplays);
+    window.addEventListener('server-auth-changed', refreshShareDisplays);
+    window.addEventListener('server-connection-changed', refreshShareDisplays);
+    window.addEventListener('google-profile-updated', refreshShareDisplays);
+    window.addEventListener('google-auth-changed', refreshShareDisplays);
+    window.addEventListener('dropbox-profile-updated', refreshShareDisplays);
 
     // Filter pills
     document.querySelectorAll('.tx-filter-pill').forEach(btn => {
@@ -2245,11 +2272,10 @@ const UITransactions = {
     const clearBtn = document.getElementById('btn-clear-tpl-account');
 
     const isSharedItem = !!acc._isSharedItem;
-    const isSharedByMe = !isSharedItem && (acc.isShared === 1 || acc.isShared === true);
-
-    const miniShareIndicator = isSharedItem
-      ? `<div class=\"mini-share-indicator shared\" style=\"position: absolute; bottom: -2px; right: -2px; width: 12px; height: 12px; border-radius: 50%; background: #3b82f6; color: #fff; display: flex; align-items: center; justify-content: center; border: 1.5px solid var(--bg-card); font-size: 7px;\" title=\"Được chia sẻ\"><i data-lucide=\"share-2\" style=\"width: 7px; height: 7px;\"></i></div>`
-      : (isSharedByMe ? `<div class=\"mini-share-indicator owner\" style=\"position: absolute; bottom: -2px; right: -2px; width: 12px; height: 12px; border-radius: 50%; background: #10b981; color: #fff; display: flex; align-items: center; justify-content: center; border: 1.5px solid var(--bg-card); font-size: 7px;\" title=\"Đang chia sẻ\"><i data-lucide=\"share-2\" style=\"width: 7px; height: 7px;\"></i></div>` : '');
+    const ownedProjs = window.ShareServiceUtils ? await window.ShareServiceUtils.loadOwnedSharedProjections() : null;
+    const miniShareIndicator = window.ShareServiceUtils
+      ? window.ShareServiceUtils.renderMiniShareIndicator(acc, { size: 12, svgSize: 7, ownedProjections: ownedProjs })
+      : '';
 
     if (input) input.value = acc.id;
     if (label) {
@@ -3467,6 +3493,7 @@ const UITransactions = {
     const toDropdownList = document.getElementById('tx-to-account-dropdown-list');
     if (!fromSelect) return;
 
+    const ownedProjs = window.ShareServiceUtils ? await window.ShareServiceUtils.loadOwnedSharedProjections() : null;
     const accounts = (await db.accounts.toArray()).filter(a => !a.isDeleted || a.isDeleted === 0);
     accounts.sort((a, b) => {
       const oA = a.order !== undefined && a.order !== null ? a.order : 999;
@@ -3534,13 +3561,12 @@ const UITransactions = {
         const bal = new Intl.NumberFormat('vi-VN').format(a.balance);
         const isSelected = String(activeFromId) === String(a.id);
         const isSharedItem = !!a._isSharedItem;
-        const isSharedByMe = !isSharedItem && (a.isShared === 1 || a.isShared === true);
         const isEditor = isSharedItem ? (a._sharedRole === 'editor') : true;
         const isReadOnly = isSharedItem && !isEditor;
 
-        const miniShareIndicator = isSharedItem
-          ? `<div class="mini-share-indicator shared" style="position: absolute; bottom: -2px; right: -2px; width: 12px; height: 12px; border-radius: 50%; background: #3b82f6; color: #fff; display: flex; align-items: center; justify-content: center; border: 1.5px solid var(--bg-card); font-size: 7px;" title="Được chia sẻ"><i data-lucide="share-2" style="width: 7px; height: 7px;"></i></div>`
-          : (isSharedByMe ? `<div class="mini-share-indicator owner" style="position: absolute; bottom: -2px; right: -2px; width: 12px; height: 12px; border-radius: 50%; background: #10b981; color: #fff; display: flex; align-items: center; justify-content: center; border: 1.5px solid var(--bg-card); font-size: 7px;" title="Đang chia sẻ"><i data-lucide="share-2" style="width: 7px; height: 7px;"></i></div>` : '');
+        const miniShareIndicator = window.ShareServiceUtils
+          ? window.ShareServiceUtils.renderMiniShareIndicator(a, { size: 12, svgSize: 7, ownedProjections: ownedProjs })
+          : '';
 
         const badgeHtml = window.UIAccounts ? `<div style="position: relative; display: inline-flex;">${window.UIAccounts.renderLogoBadge(a, 32)}${miniShareIndicator}</div>` : `
           <div class="tx-info-icon-bubble" style="background:${info.color}22; color:${info.color}; width:32px; height:32px; flex-shrink:0; position: relative; display: inline-flex;">
@@ -3579,13 +3605,12 @@ const UITransactions = {
         const bal = new Intl.NumberFormat('vi-VN').format(a.balance);
         const isSelected = String(activeToId) === String(a.id);
         const isSharedItem = !!a._isSharedItem;
-        const isSharedByMe = !isSharedItem && (a.isShared === 1 || a.isShared === true);
         const isEditor = isSharedItem ? (a._sharedRole === 'editor') : true;
         const isReadOnly = isSharedItem && !isEditor;
 
-        const miniShareIndicator = isSharedItem
-          ? `<div class="mini-share-indicator shared" style="position: absolute; bottom: -2px; right: -2px; width: 12px; height: 12px; border-radius: 50%; background: #3b82f6; color: #fff; display: flex; align-items: center; justify-content: center; border: 1.5px solid var(--bg-card); font-size: 7px;" title="Được chia sẻ"><i data-lucide="share-2" style="width: 7px; height: 7px;"></i></div>`
-          : (isSharedByMe ? `<div class="mini-share-indicator owner" style="position: absolute; bottom: -2px; right: -2px; width: 12px; height: 12px; border-radius: 50%; background: #10b981; color: #fff; display: flex; align-items: center; justify-content: center; border: 1.5px solid var(--bg-card); font-size: 7px;" title="Đang chia sẻ"><i data-lucide="share-2" style="width: 7px; height: 7px;"></i></div>` : '');
+        const miniShareIndicator = window.ShareServiceUtils
+          ? window.ShareServiceUtils.renderMiniShareIndicator(a, { size: 12, svgSize: 7, ownedProjections: ownedProjs })
+          : '';
 
         const badgeHtml = window.UIAccounts ? `<div style="position: relative; display: inline-flex;">${window.UIAccounts.renderLogoBadge(a, 32)}${miniShareIndicator}</div>` : `
           <div class="tx-info-icon-bubble" style="background:${info.color}22; color:${info.color}; width:32px; height:32px; flex-shrink:0; position: relative; display: inline-flex;">
@@ -4056,11 +4081,10 @@ const UITransactions = {
       };
       const info = iconMap[acc.type] || { icon: acc.icon || 'wallet', color: acc.color || '#4f46e5' };
       const isSharedItem = !!acc._isSharedItem;
-      const isSharedByMe = !isSharedItem && (acc.isShared === 1 || acc.isShared === true);
-
-      const miniShareIndicator = isSharedItem
-        ? `<div class="mini-share-indicator shared" style="position: absolute; bottom: -2px; right: -2px; width: 12px; height: 12px; border-radius: 50%; background: #3b82f6; color: #fff; display: flex; align-items: center; justify-content: center; border: 1.5px solid var(--bg-card); font-size: 7px;" title="Được chia sẻ"><i data-lucide="share-2" style="width: 7px; height: 7px;"></i></div>`
-        : (isSharedByMe ? `<div class="mini-share-indicator owner" style="position: absolute; bottom: -2px; right: -2px; width: 12px; height: 12px; border-radius: 50%; background: #10b981; color: #fff; display: flex; align-items: center; justify-content: center; border: 1.5px solid var(--bg-card); font-size: 7px;" title="Đang chia sẻ"><i data-lucide="share-2" style="width: 7px; height: 7px;"></i></div>` : '');
+      const ownedProjs = window.ShareServiceUtils ? await window.ShareServiceUtils.loadOwnedSharedProjections() : null;
+      const miniShareIndicator = window.ShareServiceUtils
+        ? window.ShareServiceUtils.renderMiniShareIndicator(acc, { size: 12, svgSize: 7, ownedProjections: ownedProjs })
+        : '';
 
       if (window.UIAccounts) {
         bubble.innerHTML = `<div style="position: relative; display: inline-flex;">${window.UIAccounts.renderLogoBadge(acc, 32)}${miniShareIndicator}</div>`;
@@ -4139,11 +4163,10 @@ const UITransactions = {
       };
       const info = iconMap[acc.type] || { icon: acc.icon || 'landmark', color: acc.color || '#4f46e5' };
       const isSharedItem = !!acc._isSharedItem;
-      const isSharedByMe = !isSharedItem && (acc.isShared === 1 || acc.isShared === true);
-
-      const miniShareIndicator = isSharedItem
-        ? `<div class="mini-share-indicator shared" style="position: absolute; bottom: -2px; right: -2px; width: 12px; height: 12px; border-radius: 50%; background: #3b82f6; color: #fff; display: flex; align-items: center; justify-content: center; border: 1.5px solid var(--bg-card); font-size: 7px;" title="Được chia sẻ"><i data-lucide="share-2" style="width: 7px; height: 7px;"></i></div>`
-        : (isSharedByMe ? `<div class="mini-share-indicator owner" style="position: absolute; bottom: -2px; right: -2px; width: 12px; height: 12px; border-radius: 50%; background: #10b981; color: #fff; display: flex; align-items: center; justify-content: center; border: 1.5px solid var(--bg-card); font-size: 7px;" title="Đang chia sẻ"><i data-lucide="share-2" style="width: 7px; height: 7px;"></i></div>` : '');
+      const ownedProjs = window.ShareServiceUtils ? await window.ShareServiceUtils.loadOwnedSharedProjections() : null;
+      const miniShareIndicator = window.ShareServiceUtils
+        ? window.ShareServiceUtils.renderMiniShareIndicator(acc, { size: 12, svgSize: 7, ownedProjections: ownedProjs })
+        : '';
 
       if (window.UIAccounts) {
         bubble.innerHTML = `<div style="position: relative; display: inline-flex;">${window.UIAccounts.renderLogoBadge(acc, 32)}${miniShareIndicator}</div>`;
@@ -5118,7 +5141,10 @@ const UITransactions = {
   getTxShareNote(t, acc) {
     if (!acc) return '';
     const hasOtherAuthor = (t.recordedByOther === 1) || !!t._isSharedItem;
-    const isSharedAccount = !!(acc._isSharedItem || acc.isShared || hasOtherAuthor);
+    const isActivelyShared = window.ShareServiceUtils
+      ? window.ShareServiceUtils.isItemActivelySharedByMe(acc, 'account')
+      : !!acc.isShared;
+    const isSharedAccount = !!(acc._isSharedItem || isActivelyShared || hasOtherAuthor);
     if (!isSharedAccount) return '';
 
     // Giao dịch lịch sử có người khác ghi chép không được tự ý ghi đè cờ isShared của tài khoản hiện tại

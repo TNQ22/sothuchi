@@ -339,6 +339,8 @@ class App {
           await window.SyncCoordinator.init().catch(e => console.warn('SyncCoordinator init error:', e));
         }
 
+        let startupSyncedViaCoordinator = false;
+
         // Tự động đồng bộ dữ liệu từ Google Drive khi mở app
         if (window.googleDriveService && window.googleDriveService.clientId && window.googleDriveService.autoSync) {
           if (!window.googleDriveService.hasValidToken() && window.googleDriveService.workerUrl && window.googleDriveService.refreshToken) {
@@ -349,6 +351,7 @@ class App {
           if (window.googleDriveService.hasValidToken()) {
             console.log('[GoogleDrive] Token còn hạn, tự động đồng bộ khi mở app...');
             if (window.SyncCoordinator) {
+              startupSyncedViaCoordinator = true;
               window.SyncCoordinator.syncAll(true).catch(e => console.warn('Startup sync:', e));
             } else {
               window.googleDriveService.sync().catch(e => console.warn('Startup sync:', e));
@@ -361,8 +364,19 @@ class App {
           }
         }
 
+        // Tự động đồng bộ dữ liệu từ Dropbox khi mở app
+        if (!startupSyncedViaCoordinator && window.dropboxService && window.dropboxService.isAutoSyncEnabled()) {
+          console.log('[Dropbox] Tự động đồng bộ khi mở app...');
+          if (window.SyncCoordinator) {
+            startupSyncedViaCoordinator = true;
+            window.SyncCoordinator.syncAll(true).catch(e => console.warn('[Dropbox] Startup sync:', e));
+          } else {
+            window.dropboxService.sync().catch(e => console.warn('[Dropbox] Startup sync:', e));
+          }
+        }
+
         // Tự động đồng bộ với Máy Chủ Riêng khi mở app
-        if (window.serverSyncService && window.serverSyncService.isAutoSyncEnabled()) {
+        if (!startupSyncedViaCoordinator && window.serverSyncService && window.serverSyncService.isAutoSyncEnabled()) {
           console.log('[ServerSync] Tự động đồng bộ với Máy Chủ Riêng khi mở app...');
           window.serverSyncService.sync()
             .then(async () => {
@@ -1519,8 +1533,10 @@ class App {
     });
 
     window.addEventListener('sync-success', async (e) => {
-      if (dot) dot.className = 'status-dot';
-      if (text) text.textContent = 'Đã đồng bộ Drive';
+      if (!window.SyncCoordinator) {
+        if (dot) dot.className = 'status-dot active';
+        if (text) text.textContent = `Đã đồng bộ ${e.detail?.target || 'Đám mây'}`;
+      }
       const dataChanged = e.detail?.dataChanged !== false;
       if (dataChanged) {
         if (window.UIBudgets && typeof window.UIBudgets.init === 'function') {

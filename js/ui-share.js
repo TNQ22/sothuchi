@@ -26,15 +26,12 @@ const UniversalShareModal = {
     const gService = window.googleDriveService;
     const dService = window.dropboxService;
 
-    // 1. Kiểm tra trạng thái khả dụng thực tế của từng dịch vụ (đang kích hoạt / có thể chia sẻ):
-    // - Máy Chủ Riêng (Self-Hosted): Đang có URL kết nối, có token xác thực người dùng và autoSync !== false
-    const isServerActive = Boolean(sService && sService.serverUrl && sService.token && sService.userProfile && sService.autoSync !== false);
-    // - Google Drive: Đang kết nối OAuth với tài khoản Google (có accessToken) và autoSync !== false
-    const isDriveActive = Boolean(gService && gService.isConnected && gService.accessToken && gService.autoSync !== false);
-    // - Dropbox: Đang kết nối OAuth với tài khoản Dropbox (có accessToken / refreshToken / userProfile) và autoSync !== false
-    const isDropboxActive = Boolean(dService && (dService.userProfile || dService.accessToken || dService.refreshToken) && dService.autoSync !== false);
+    const states = window.ShareServiceUtils ? window.ShareServiceUtils.getServiceConnectionStates() : null;
+    const isServerActive = states ? states.server.active : Boolean(sService && sService.serverUrl && sService.token && sService.userProfile && sService.autoSync !== false);
+    const isDriveActive = states ? states['google-drive'].active : Boolean(gService && gService.isConnected && gService.autoSync !== false);
+    const isDropboxActive = states ? states.dropbox.active : Boolean(dService && (dService.userProfile || dService.accessToken || dService.refreshToken) && dService.autoSync !== false);
 
-    // 2. Nếu mục này ĐÃ có liên kết / tệp chia sẻ trên Google Drive hoặc Dropbox:
+    // 2. Nếu mục này ĐÃ có liên kết / tệp chia sẻ trên dịch vụ đang kích hoạt:
     if (isDriveActive && gService && typeof gService.getSharedFileId === 'function') {
       try {
         const gDriveFileId = await gService.getSharedFileId(type, id);
@@ -244,12 +241,17 @@ const UniversalShareModal = {
 
   renderServices() {
     const sService = window.serverSyncService;
-    const isServerLoggedIn = Boolean(sService && sService.token && sService.userProfile);
+    const gService = window.googleDriveService;
+    const dService = window.dropboxService;
+    const states = window.ShareServiceUtils ? window.ShareServiceUtils.getServiceConnectionStates() : null;
+
+    const isServerLoggedIn = states ? states.server.loggedIn : Boolean(sService && sService.token && sService.userProfile);
+    const isServerActive = states ? states.server.active : (isServerLoggedIn && sService.autoSync !== false);
     const isServerReachable = Boolean(sService && sService.connectionStatus === 'connected');
 
     let serverStatusText = 'Chưa kết nối';
     let serverStatusClass = 'not-connected';
-    if (isServerLoggedIn && sService.autoSync !== false) {
+    if (isServerActive) {
       serverStatusText = 'Đã kết nối';
       serverStatusClass = 'connected';
     } else if (isServerLoggedIn) {
@@ -279,13 +281,16 @@ const UniversalShareModal = {
     }
 
     // Cập nhật badge trên menu option của Google Drive
-    const gService = window.googleDriveService;
-    const isDriveConnected = Boolean(gService && (gService.userProfile || gService.isConnected));
+    const isDriveConnected = states ? states['google-drive'].loggedIn : Boolean(gService && (gService.userProfile || gService.isConnected));
+    const isDriveActive = states ? states['google-drive'].active : (isDriveConnected && gService.autoSync !== false);
     let driveStatusText = 'Chưa kết nối';
     let driveStatusClass = 'not-connected';
-    if (isDriveConnected) {
+    if (isDriveActive) {
       driveStatusText = 'Đã kết nối';
       driveStatusClass = 'connected';
+    } else if (isDriveConnected) {
+      driveStatusText = 'Đã tắt đồng bộ';
+      driveStatusClass = 'ready';
     }
 
     const gdrivePill = document.getElementById('share-service-option-gdrive-pill');
@@ -299,11 +304,11 @@ const UniversalShareModal = {
     }
 
     // Cập nhật badge trên menu option của Dropbox
-    const dService = window.dropboxService;
-    const isDropboxConnected = Boolean(dService && (dService.userProfile || dService.accessToken || dService.refreshToken));
+    const isDropboxConnected = states ? states.dropbox.loggedIn : Boolean(dService && (dService.userProfile || dService.accessToken || dService.refreshToken));
+    const isDropboxActive = states ? states.dropbox.active : (isDropboxConnected && dService.autoSync !== false);
     let dropboxStatusText = 'Chưa kết nối';
     let dropboxStatusClass = 'not-connected';
-    if (isDropboxConnected && dService.autoSync !== false) {
+    if (isDropboxActive) {
       dropboxStatusText = 'Đã kết nối';
       dropboxStatusClass = 'connected';
     } else if (isDropboxConnected) {
@@ -837,6 +842,9 @@ const UniversalShareModal = {
       }
 
       // Xác định cờ isShared chung cho item: Nếu item còn bất kỳ projection nào ở bất kỳ dịch vụ nào -> 1, ngược lại -> 0
+      if (window.ShareServiceUtils) {
+        window.ShareServiceUtils.setOwnedSharedProjectionsCache(ownedList);
+      }
       const stillSharedAnywhere = ownedList.some(x => x.itemType === this.currentType && String(x.itemId) === String(this.currentId));
       const finalVal = stillSharedAnywhere ? 1 : 0;
 
